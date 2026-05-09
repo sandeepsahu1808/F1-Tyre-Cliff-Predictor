@@ -1,0 +1,33 @@
+# ── Data (large files, never commit raw data) ──────────────
+data/raw/
+data/processed/
+data/features/
+
+# ── Models (binary files, use MLflow instead) ───────────────
+models/*.pkl
+mlruns/
+
+# ── Keep evaluation plots so they show on GitHub ───────────
+!models/plots/
+!models/plots/*.png
+
+# ── Private / AI instruction files ─────────────────────────
+AI_Instructions.docx
+CURSOR_PROMPT.md
+
+# ── Python ─────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+.pytest_cache/
+htmlcov/
+
+# ── Environment ─────────────────────────────────────────────
+.env
+.venv/
+venv/
+
+# ── macOS ───────────────────────────────────────────────────
+.DS_Store
