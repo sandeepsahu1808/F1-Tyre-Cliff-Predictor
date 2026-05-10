@@ -15,7 +15,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from imblearn.over_sampling import SMOTE
-from sklearn.metrics import roc_auc_score, f1_score, precision_score, recall_score
+from sklearn.metrics import roc_auc_score, f1_score, precision_score, recall_score, average_precision_score
 from sklearn.preprocessing import LabelEncoder
 from src.config import *
 
@@ -47,7 +47,7 @@ def tune_threshold(model, X_val, y_val):
     """Find threshold that maximises F1 on validation set."""
     probs = model.predict_proba(X_val)[:, 1]
     best_f1, best_thresh = 0, 0.5
-    for thresh in np.arange(0.3, 0.71, 0.02):
+    for thresh in np.arange(0.05, 0.96, 0.01):
         preds = (probs >= thresh).astype(int)
         f1 = f1_score(y_val, preds, zero_division=0)
         if f1 > best_f1:
@@ -79,18 +79,18 @@ def compute_cliff_mae(model, X_test, test_df, threshold):
 
     return np.mean(errors) if errors else float('nan')
 
-def objective(trial, X_train_s, y_train_s, X_val, y_val):
+def objective(trial, X_train_s, y_train_s, X_val, y_val, scale_weight):
     params = {
         'objective':        'binary',
         'metric':           'binary_logloss',
         'verbosity':        -1,
         'boosting_type':    'gbdt',
-        'class_weight':     'balanced',
-        'n_estimators':     trial.suggest_int('n_estimators', 100, 2000),
-        'max_depth':        trial.suggest_int('max_depth', 3, 12),
+        'scale_pos_weight': scale_weight,
+        'n_estimators':     trial.suggest_int('n_estimators', 100, 1200),
+        'max_depth':        trial.suggest_int('max_depth', 3, 8),
         'learning_rate':    trial.suggest_float('learning_rate', 0.005, 0.3, log=True),
-        'num_leaves':       trial.suggest_int('num_leaves', 20, 300),
-        'min_child_samples':trial.suggest_int('min_child_samples', 10, 100),
+        'num_leaves':       trial.suggest_int('num_leaves', 20, 200),
+        'min_child_samples':trial.suggest_int('min_child_samples', 20, 100),
         'subsample':        trial.suggest_float('subsample', 0.6, 1.0),
         'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
         'reg_alpha':        trial.suggest_float('reg_alpha', 0, 10),
@@ -104,7 +104,8 @@ def objective(trial, X_train_s, y_train_s, X_val, y_val):
         callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(-1)]
     )
     val_probs = model.predict_proba(X_val)[:, 1]
-    return -roc_auc_score(y_val, val_probs)
+    # Optimize PR-AUC — better than ROC-AUC for imbalanced data
+    return -average_precision_score(y_val, val_probs)
 
 def train(experiment_name=MLFLOW_EXPERIMENT, n_trials=OPTUNA_TRIALS):
     mlflow.set_experiment(experiment_name)
@@ -116,22 +117,29 @@ def train(experiment_name=MLFLOW_EXPERIMENT, n_trials=OPTUNA_TRIALS):
         logger.error("Please collect at least one TRAIN season (e.g. 2022) before training.")
         return None, None, None
 
-    X_train_s, y_train_s = apply_smote(X_train, y_train)
+    # Use scale_pos_weight instead of SMOTE + class_weight combo
+    # (double-correction distorts probabilities)
+    neg_count = (y_train == 0).sum()
+    pos_count = (y_train == 1).sum()
+    scale_weight = neg_count / max(pos_count, 1)
+    logger.info(f"Class balance: cliff={pos_count} | normal={neg_count} | scale_pos_weight={scale_weight:.1f}")
+
+    # No SMOTE — scale_pos_weight handles imbalance with better probability calibration
 
     # Optuna tuning
     logger.info(f"Starting Optuna: {n_trials} trials")
     study = optuna.create_study(direction='minimize', sampler=optuna.samplers.TPESampler(seed=RANDOM_STATE))
-    study.optimize(lambda t: objective(t, X_train_s, y_train_s, X_val, y_val), n_trials=n_trials)
+    study.optimize(lambda t: objective(t, X_train, y_train, X_val, y_val, scale_weight), n_trials=n_trials)
 
     best_params = study.best_params
     best_params.update({'objective': 'binary', 'metric': 'binary_logloss',
-                        'verbosity': -1, 'class_weight': 'balanced', 'random_state': RANDOM_STATE})
+                        'verbosity': -1, 'scale_pos_weight': scale_weight, 'random_state': RANDOM_STATE})
 
     # Train final model
     logger.info("Training final model with best params")
     final_model = lgb.LGBMClassifier(**best_params)
     final_model.fit(
-        X_train_s, y_train_s,
+        X_train, y_train,
         eval_set=[(X_val, y_val)],
         callbacks=[lgb.early_stopping(50, verbose=False), lgb.log_evaluation(100)]
     )
