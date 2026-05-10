@@ -54,20 +54,29 @@ MLFLOW_MODEL_NAME = "f1_tyre_cliff"
 # ── API ────────────────────────────────────────────────────
 API_RATE_LIMIT    = "60/minute"
 
-# ── Feature columns (32) ───────────────────────────────────
+# ── Feature columns (18 — strictly leak-free) ─────────────
+# Removed ALL features derived from or correlated with label inputs:
+#   lap_time_delta, lap_time_delta3, lap_time_delta_abs → label cond1
+#   lap_time_s, lap_time_zscore, pace_loss_from_best    → label cond2
+#   speed_drop_rate, speed_st_zscore                     → derived from speed_st (label cond3)
+#   tyre_deg_rate                                        → uses lap_time_delta
+#   s1_delta, s2_delta, s3_delta                         → reconstruct lap_time_delta
+#   stint_mean_laptime, stint_std_laptime                → derived from lap_time_s (temporal leak)
 FEATURE_COLS = [
-    # Raw
-    "tyre_life", "air_temp", "track_temp", "humidity", "speed_st",
-    "s1_time_s", "s2_time_s", "s3_time_s", "is_personal_best",
-    # Engineered
-    "lap_time_delta", "lap_time_delta3", "lap_time_zscore",
-    "tyre_deg_rate", "speed_drop_rate", "stint_relative_lap",
-    "temp_load", "compound_encoded", "circuit_type_encoded",
-    "is_sc_lap", "pace_loss_from_best", "lap_time_s",
+    # Physical tyre state (causal)
+    "tyre_life", "tyre_life_sq",
+    "stint_relative_lap", "compound_age_ratio",
+    # Environment (causal)
+    "air_temp", "track_temp", "humidity",
+    "track_temp_delta", "temp_load",
+    # Speed (raw measurement)
+    "speed_st",
+    # Sector times (raw, not deltas)
+    "s1_time_s", "s2_time_s", "s3_time_s",
     # Stint context
-    "stint_lap_count", "stint_mean_laptime", "stint_std_laptime",
-    "s1_delta", "s2_delta", "s3_delta",
-    "tyre_life_sq", "lap_time_delta_abs", "speed_st_zscore",
-    "track_temp_delta", "compound_age_ratio"
+    "stint_lap_count",
+    # Categorical
+    "compound_encoded", "circuit_type_encoded",
+    "is_sc_lap", "is_personal_best",
 ]
 TARGET_COL = "cliff_label"
