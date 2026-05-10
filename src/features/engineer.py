@@ -23,16 +23,9 @@ def compute_stint_features(group):
     g['lap_time_delta3']    = g['lap_time_delta'].rolling(3, min_periods=1).mean()
     g['lap_time_delta_abs'] = g['lap_time_delta'].abs()
 
-    # Normalisation within stint
-    stint_mean = g['lap_time_s'].mean()
-    stint_std  = g['lap_time_s'].std()
-    # Handle std=0 or NaN by clipping appropriately to avoid div by zero
-    if pd.isna(stint_std) or stint_std < 0.001:
-        stint_std = 0.001
-        
-    g['stint_mean_laptime'] = stint_mean
-    g['stint_std_laptime']  = stint_std
-    g['lap_time_zscore']    = (g['lap_time_s'] - stint_mean) / stint_std
+    # Normalisation within stint — expanding window (past laps only, no future leakage)
+    g['stint_mean_laptime'] = g['lap_time_s'].expanding().mean()
+    g['stint_std_laptime']  = g['lap_time_s'].expanding().std().fillna(0).clip(lower=0.001)
 
     # Degradation rate
     g['tyre_deg_rate'] = g['lap_time_delta'] / g['tyre_life'].clip(lower=1)
@@ -73,10 +66,12 @@ def compute_stint_features(group):
 
     return g
 
-def label_cliff_for_stint(group):
+def label_cliff_for_stint(group, driver_baselines):
     """
     Label first lap in stint where tyre cliff occurs.
-    Cliff = sustained pace loss + absolute threshold + speed drop.
+    Cliff = driver-relative anomaly: lap_time_delta > driver's season
+    median + 2*std. This makes cliff relative to each driver's baseline,
+    not a fixed threshold — harder to learn, more realistic.
     Only one cliff label per stint (first qualifying lap).
     SC laps excluded from cliff detection.
     """
@@ -86,15 +81,29 @@ def label_cliff_for_stint(group):
     # Only consider clean green-flag laps
     clean = g[g['is_sc_lap'] == 0]
 
-    if len(clean) < 4:  # not enough laps for rolling window
+    if len(clean) < 4:
         group['cliff_label'] = cliff_label
         return group
 
-    cond1 = clean['lap_time_delta3'] > CLIFF_DELTA_THRESHOLD          # 1.5s rolling loss
-    cond2 = clean['lap_time_s'] > clean['lap_time_s'].median() + CLIFF_ABS_THRESHOLD  # 2.0s abs
-    cond3 = clean['speed_st'] < clean['speed_st'].mean() - CLIFF_SPEED_DROP           # 5 km/h drop
+    # Get driver's season-wide baseline for delta
+    season = g['season'].iloc[0]
+    driver = g['driver'].iloc[0]
+    key = (season, driver)
 
-    candidates = clean[cond1 & cond2 & cond3]
+    if key not in driver_baselines:
+        group['cliff_label'] = cliff_label
+        return group
+
+    baseline_median, baseline_std = driver_baselines[key]
+
+    # Guard against tiny std (driver with very consistent pace)
+    if pd.isna(baseline_std) or baseline_std < 0.1:
+        baseline_std = 0.5
+
+    # Cliff = delta anomaly relative to driver's own performance
+    cond = clean['lap_time_delta'] > baseline_median + 2 * baseline_std
+
+    candidates = clean[cond]
 
     if len(candidates) > 0:
         first_cliff_idx = candidates.index[0]
@@ -123,11 +132,19 @@ def main():
     df = df.groupby(['season', 'race_name', 'driver', 'stint_number'], group_keys=False)\
            .apply(compute_stint_features)
 
-    logger.info("Step 4 — Cliff Labelling Algorithm")
-    df = df.groupby(['season', 'race_name', 'driver', 'stint_number'], group_keys=False)\
-           .apply(label_cliff_for_stint)
+    logger.info("Step 4 — Compute Driver Baselines")
+    # Compute each driver's season-wide baseline for lap_time_delta
+    # Only use clean (non-SC) laps for baseline
+    clean_laps = df[df['is_sc_lap'] == 0].dropna(subset=['lap_time_delta'])
+    baseline_stats = clean_laps.groupby(['season', 'driver'])['lap_time_delta'].agg(['median', 'std'])
+    driver_baselines = {idx: (row['median'], row['std']) for idx, row in baseline_stats.iterrows()}
+    logger.info(f"Computed baselines for {len(driver_baselines)} driver-season pairs")
 
-    logger.info("Step 5 — Final Cleanup")
+    logger.info("Step 5 — Cliff Labelling (driver-relative anomaly)")
+    df = df.groupby(['season', 'race_name', 'driver', 'stint_number'], group_keys=False)\
+           .apply(lambda g: label_cliff_for_stint(g, driver_baselines))
+
+    logger.info("Step 6 — Final Cleanup")
     KEEP_COLS = ['season', 'race_name', 'driver', 'stint_number', 'lap_number'] \
                 + FEATURE_COLS + [TARGET_COL]
     
